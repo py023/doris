@@ -20,18 +20,20 @@
 import json
 import logging
 import re
-import shlex
-import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from process import RECOVERABLE, boolean, redact, require, require_full_sha, sh, step, write_json
+from submit_review import OUTPUT_FILE
 
 SKILL_PATH = ".claude/skills/code-review/SKILL.md"
 # Release branches that may predate the review skill; it is then read from the trusted revision.
-SKILL_FALLBACK_BRANCHES = {"branch-4.2", "branch-4.1", "branch-4.0"}
+SKILL_FALLBACK_BRANCHES = {"branch-4.2", "branch-4.1", "branch-4.0", "branch-3.1", "branch-3.0", "branch-2.1"}
 GUIDE_REFERENCE = re.compile(r"`([^`\n]+/AGENTS\.md)`")
+BLOCKING_PREFIX = re.compile(r"^\s*(?:\*\*)?\[P[01]\]")
+DIFF_CONFIG = ("-c", "core.quotePath=false", "-c", "diff.algorithm=myers",
+               "-c", "diff.context=3", "-c", "diff.noprefix=false")
 READ_SKILL = "Before reviewing code, read and follow `{path}`. Pass this exact path to every review subagent.\n"
 FALLBACK_NOTE = (
     "The workflow supplied missing guidance from {revision}. Existing checkout guides and branch code take "
@@ -44,6 +46,7 @@ class Target:
     number: int
     head: str
     base: str
+    base_ref: str = ""
     focus: str = ""
     manage_status: bool = True
 
@@ -51,6 +54,8 @@ class Target:
     def resolve(cls, event, github):
         """A dispatch names its head/base; a /review comment reviews the live PR."""
         live = github.pull(event.pr_number)
+        base_ref = live["base"]["ref"]
+        require(bool(base_ref), "PR base ref is empty")
         if event.name == "workflow_dispatch":
             head, base = event.inputs["head_sha"], event.inputs["base_sha"]
             manage_status = boolean(event.inputs.get("manage_status", True))
@@ -58,19 +63,25 @@ class Target:
             head, base, manage_status = live["head"]["sha"], live["base"]["sha"], True
         require_full_sha("head", head)
         require_full_sha("base", base)
-        require(not manage_status or (head, base) == (live["head"]["sha"], live["base"]["sha"]),
-                "Refusing to update status for a PR/head/base mismatch")
-        return cls(event.pr_number, head, base, event.focus, manage_status)
+        if manage_status:
+            require(live["state"] == "open", "Refusing to update status for a closed PR")
+            require(head == live["head"]["sha"], "Refusing to update status for a PR/head mismatch")
+        return cls(event.pr_number, head, base, base_ref, event.focus, manage_status)
 
 
-def required_agents(root, changed):
-    """AGENTS.md files on the path from the repository root to every changed file, root first."""
+def candidate_agents(changed):
+    """Candidate AGENTS.md paths from the repository root to every changed file, root first."""
     candidates = {"AGENTS.md": None}
     for name in changed:
         for parent in reversed(PurePosixPath(name).parents):
             if str(parent) != ".":
                 candidates[f"{parent}/AGENTS.md"] = None
-    return [name for name in candidates if (root / name).is_file()]
+    return list(candidates)
+
+
+def required_agents(root, changed):
+    """AGENTS.md files on the path from the repository root to every changed file, root first."""
+    return [name for name in candidate_agents(changed) if (root / name).is_file()]
 
 
 class ReviewContext:
@@ -95,13 +106,17 @@ class ReviewContext:
 
     def prepare(self):
         self.dir = Path(tempfile.mkdtemp(prefix=".code-review.", dir=self.root))
+        (self.dir / "subagents").mkdir(exist_ok=True)
         with step("Fetch existing PR review threads", self.options.threads_timeout):
             self.write_threads()
         with step("Prepare authoritative PR context and review prompt", self.options.context_timeout):
             self.write("review_focus.txt", self.target.focus + "\n" if self.target.focus.strip()
                        else "No additional user-provided review focus.\n")
-            branch, guides = self.write_diff()
-            self.write_prompt(guides, self.review_skill(branch))
+            changed, agents = self.write_diff()
+            skill, agents = self.review_skill(self.target.base_ref, changed, agents)
+            self.write("required_agents.txt", "".join(path + "\n" for path in agents))
+            guides = "".join(f"- {path}\n" for path in agents) or "- No AGENTS.md files found.\n"
+            self.write_prompt(guides, skill)
 
     def write_threads(self):
         """Existing inline threads are auxiliary context: a failure to load them is reported, not fatal."""
@@ -112,12 +127,22 @@ class ReviewContext:
             threads = {}
             for comment in comments:
                 threads.setdefault(comment.get("in_reply_to_id") or comment["id"], []).append(comment)
+
+            def thread_sort_key(items):
+                root = items[0]
+                is_blocking = (root.get("in_reply_to_id") is None
+                               and BLOCKING_PREFIX.match(root.get("body") or "") is not None)
+                return (is_blocking, root.get("created_at", ""))
+
             limit, sections = self.options.context_body_chars, []
-            for thread in sorted(threads.values(), key=lambda items: items[0].get("created_at", ""),
-                                 reverse=True)[:self.options.context_threads]:
+            for thread in sorted(threads.values(), key=thread_sort_key, reverse=True)[:self.options.context_threads]:
                 root = thread[0]
                 line = root.get("line") or root.get("original_line") or "n/a"
-                lines = [f"### {root.get('path', '(unknown path)')}:{line}", f"URL: {root.get('html_url', '')}",
+                root_id = (str(root["id"]) if root.get("in_reply_to_id") is None
+                           else "n/a (root comment deleted; cannot be referenced in existing_blocking_comment_ids)")
+                lines = [f"### {root.get('path', '(unknown path)')}:{line}",
+                         f"Root comment ID: {root_id}",
+                         f"URL: {root.get('html_url', '')}",
                          "Comments:"]
                 for comment in thread:
                     body = comment.get("body") or ""
@@ -131,6 +156,7 @@ class ReviewContext:
         except RECOVERABLE as error:
             logging.warning("Could not load existing review threads (%s)", type(error).__name__)
             details = redact(getattr(error, "stderr", None) or str(error))
+            self.write("pr_review_comments.json", "[]\n")
             self.write("pr_review_comments_error.log", details + "\n")
             text = ("Existing PR review threads could not be fetched or formatted for this run.\n\n"
                     "Proceed with the automated review without this auxiliary context.\n\n\n"
@@ -138,29 +164,36 @@ class ReviewContext:
         self.write("pr_review_threads.md", text + "\n")
 
     def write_diff(self):
-        """Write the authoritative diff and AGENTS.md list; return the base branch and the guide block."""
+        """Write the authoritative diff and return changed paths plus checkout AGENTS.md paths."""
         head, base = self.target.head, self.target.base
         require(self.git("rev-parse", "HEAD").strip() == head, "Checkout does not match the requested review head")
-        live = self.github.require_target(self.target.number, head, base)
+        if self.target.manage_status:
+            self.github.require_target(self.target.number, head, self.target.base_ref)
         require(self.git("rev-parse", "--is-shallow-repository").strip() == "false",
                 "Full commit history is required for the authoritative PR diff")
-        changed = self.git("diff", "--name-only", "--no-ext-diff", f"{base}...{head}")
+        changed = self.git(*DIFF_CONFIG, "diff", "--name-only", "--no-ext-diff", f"{base}...{head}")
         self.write("pr_changed_files.txt", changed)
-        self.write("pr.diff", self.git("diff", "--no-ext-diff", "--no-color", f"{base}...{head}"))
-        agents = required_agents(self.root, changed.splitlines())
-        self.write("required_agents.txt", "".join(path + "\n" for path in agents))
-        return live["base"]["ref"], "".join(f"- {path}\n" for path in agents) or "- No AGENTS.md files found.\n"
+        self.write("pr.diff", self.git(*DIFF_CONFIG, "diff", "--no-ext-diff", "--no-color", f"{base}...{head}"))
+        changed_lines = changed.splitlines()
+        return changed_lines, required_agents(self.root, changed_lines)
 
-    def review_skill(self, branch):
-        """The instruction naming the review skill; old release branches get it from the trusted revision."""
-        if branch not in SKILL_FALLBACK_BRANCHES:
-            return "Before reviewing code, read and strictly follow the code review skill in this repository.\n"
-        if (self.root / SKILL_PATH).is_file():
-            return READ_SKILL.format(path=SKILL_PATH)
-        revision = self.options.trusted_revision
+    def _ensure_trusted_revision(self, revision):
         require_full_sha("trusted revision", revision)
         if sh("git", "cat-file", "-e", f"{revision}^{{commit}}", cwd=self.root, capture=True, check=False).returncode:
             self.git("fetch", "--no-tags", "origin", revision, capture=False)
+
+    def _has_trusted_blob(self, revision, name):
+        return sh("git", "cat-file", "-e", f"{revision}:{name}", cwd=self.root, capture=True,
+                  check=False).returncode == 0
+
+    def review_skill(self, branch, changed, agents):
+        """The instruction naming the review skill; old release branches get missing guidance from trusted_revision."""
+        if branch not in SKILL_FALLBACK_BRANCHES:
+            return "Before reviewing code, read and strictly follow the code review skill in this repository.\n", agents
+        if (self.root / SKILL_PATH).is_file():
+            return READ_SKILL.format(path=SKILL_PATH), agents
+        revision = self.options.trusted_revision
+        self._ensure_trusted_revision(revision)
         bundle, sources = self.dir / "review-guidance", {}
 
         def trusted(name):
@@ -186,27 +219,35 @@ class ReviewContext:
 
         skill = trusted(SKILL_PATH)
         skill.write_text(GUIDE_REFERENCE.sub(guide, skill.read_text()))
+        resolved_agents = []
+        for name in candidate_agents(changed):
+            local = self.root / name
+            if local.is_file():
+                resolved_agents.append(name)
+            elif self._has_trusted_blob(revision, name):
+                fallback_path = trusted(name).relative_to(self.root).as_posix()
+                sources.setdefault(name, fallback_path)
+                resolved_agents.append(fallback_path)
         path = skill.relative_to(self.root).as_posix()
         write_json(self.dir / "review_guidance_sources.json",
                    dict(base_ref=branch, trusted_ref=revision, skill=path, guides=sources))
-        return READ_SKILL.format(path=path) + FALLBACK_NOTE.format(revision=revision)
+        return READ_SKILL.format(path=path) + FALLBACK_NOTE.format(revision=revision), resolved_agents
 
     def write_prompt(self, guides, skill):
         templates, relative = self.options.templates, self.dir.relative_to(self.root).as_posix()
-        helper = Path(__file__).with_name("submit_review.py")
         replacements = {
             "PLACEHOLDER_REPO": self.github.repository,
             "PLACEHOLDER_PR_NUMBER": str(self.target.number),
             "PLACEHOLDER_HEAD_SHA": self.target.head,
             "PLACEHOLDER_BASE_SHA": self.target.base,
             "PLACEHOLDER_CONTEXT_DIR": relative,
+            "PLACEHOLDER_SUBAGENTS_DIR": f"{relative}/subagents",
+            "PLACEHOLDER_OUTPUT_FILE": f"{relative}/{OUTPUT_FILE}",
             "PLACEHOLDER_REQUIRED_AGENTS_BLOCK": guides,
             "PLACEHOLDER_REVIEW_SKILL_BLOCK": skill,
-            "PLACEHOLDER_SUBMIT_COMMAND": shlex.join([sys.executable, str(helper)]),
         }
-        prompt = (templates / "review.txt").read_text()
-        for placeholder, value in replacements.items():
-            prompt = prompt.replace(placeholder, value)
+        pattern = re.compile("|".join(re.escape(key) for key in replacements))
+        prompt = pattern.sub(lambda match: replacements[match[0]], (templates / "review.txt").read_text())
         self.write("review_prompt.txt", prompt)
         self.write("subagent_review_findings.md", (templates / "ledger.txt").read_text())
         self.write("codex_goal_prompt.txt",

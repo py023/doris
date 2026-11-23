@@ -31,16 +31,18 @@ EFFORTS = {
        for suffix in ('', '[1m]')},
     **{model: {'xhigh', 'max', 'ultra'} for model in ('gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-astra')},
 }
-SOURCE = re.compile(r'code-review/source/(automated|local|skip)/pr-(\d+)/base-([0-9a-fA-F]{40})')
+SOURCE_REF = re.compile(r'code-review/source/(automated|local|skip)/pr-(\d+)/ref-(.+)')
+SOURCE_LEGACY_BASE = re.compile(r'code-review/source/(automated|local|skip)/pr-(\d+)/base-([0-9a-fA-F]{40})')
 MAX_BASE_LAG = timedelta(hours=48)
 # Concurrent workers may interleave their aggregate writes; see StatusWorkflow.aggregate.
 AGGREGATE_ROUNDS = 3
 
 
 def parse_comment(comment):
-    require(comment.count(BEGIN) == comment.count(END) == 1, 'Expected one review marker pair')
-    require(comment.index(BEGIN) < comment.index(END), 'Review markers are out of order')
-    blocks = re.findall(r'```yaml\n(.*?)\n```', comment.split(BEGIN)[1].split(END)[0], flags=re.DOTALL)
+    normalized = comment.replace('\r\n', '\n').replace('\r', '\n')
+    require(normalized.count(BEGIN) == normalized.count(END) == 1, 'Expected one review marker pair')
+    require(normalized.index(BEGIN) < normalized.index(END), 'Review markers are out of order')
+    blocks = re.findall(r'```yaml\n(.*?)\n```', normalized.split(BEGIN)[1].split(END)[0], flags=re.DOTALL)
     require(len(blocks) == 1, 'Expected one fenced yaml block')
     rows = [line.partition(':') for line in blocks[0].splitlines()]
     require(all(separator for _, separator, _ in rows), 'Every yaml line must be "key: value"')
@@ -79,23 +81,39 @@ def validate_comment(fields, repository, number, head, base, author):
     timestamp(fields['reviewed_at'])
 
 
+def _clip_description(text):
+    return text if len(text) <= 140 else text[:137] + '...'
+
+
 def resolve_status(pulls, statuses, head):
     require_full_sha('head', head)
-    contexts = set()
+    contexts, legacy_keys = set(), {}
     for pr in pulls:
         if pr['state'] == 'open' and pr['head']['sha'].casefold() == head.casefold():
-            require_full_sha('base', pr['base']['sha'])
-            contexts.add((pr['number'], pr['base']['sha'].casefold()))
+            base_ref = pr['base']['ref']
+            require(bool(base_ref), 'PR base ref is empty')
+            key = (pr['number'], base_ref)
+            contexts.add(key)
+            base_sha = pr['base'].get('sha')
+            if base_sha:
+                legacy_keys[(pr['number'], base_sha.casefold())] = key
     if not contexts:
         return 'pending', f'No open pull request currently uses {head[:12]}.'
     latest = {item['context']: item for item in sorted(statuses, key=lambda item: item['id'])}
     approved, blocked, incomplete, automated = set(), set(), set(), {}
-    for context, item in latest.items():
-        match = SOURCE.fullmatch(context)
-        if match is None:
-            continue
-        kind, number, base = match.groups()
-        key = (int(number), base.casefold())
+    for context, item in sorted(latest.items(), key=lambda pair: pair[1]['id']):
+        match = SOURCE_REF.fullmatch(context)
+        if match is not None:
+            kind, number, base_ref = match.groups()
+            key = (int(number), base_ref)
+        else:
+            legacy = SOURCE_LEGACY_BASE.fullmatch(context)
+            if legacy is None:
+                continue
+            kind, number, base_sha = legacy.groups()
+            key = legacy_keys.get((int(number), base_sha.casefold()))
+            if key is None:
+                continue
         if kind == 'automated':
             automated[key] = item
         if item['state'] == 'success':
@@ -107,15 +125,15 @@ def resolve_status(pulls, statuses, head):
     missing = contexts - approved  # Authorized local PASS/skip still overrides an automated failure.
     failures = sorted(missing & blocked)
     if failures:
-        number, base = failures[0]
-        reason = 'did not converge' if (number, base) in incomplete else 'completed with P0/P1'
-        return 'failure', f'Review {reason} for PR #{number} at {base[:12]}.'
+        number, base_ref = failures[0]
+        reason = 'did not converge' if (number, base_ref) in incomplete else 'completed with P0/P1'
+        return 'failure', _clip_description(f'Review {reason} for PR #{number} targeting {base_ref}.')
     if missing:
-        number, base = min(missing)
+        number, base_ref = min(missing)
         suffix = f' (+{len(missing) - 1} more)' if len(missing) > 1 else ''
-        source = automated.get((number, base), {})
-        description = source.get('description') or f'Awaiting code review for PR #{number} at {base[:12]}'
-        return 'pending', description.rstrip('.') + suffix + '.'
+        source = automated.get((number, base_ref), {})
+        description = source.get('description') or f'Awaiting code review for PR #{number} targeting {base_ref}'
+        return 'pending', _clip_description(description.rstrip('.') + suffix + '.')
     noun = 'context' if len(contexts) == 1 else 'contexts'
     return 'success', f'Code review passed for {len(contexts)} open PR {noun} on {head[:12]}.'
 
@@ -125,11 +143,11 @@ class StatusWorkflow:
         self.github, self.run_url, self.skip_policy = github, run_url, skip_policy
 
     @staticmethod
-    def source(kind, number, base):
-        return f'code-review/source/{kind}/pr-{number}/base-{base}'
+    def source(kind, number, base_ref):
+        return f'code-review/source/{kind}/pr-{number}/ref-{base_ref}'
 
     def publish(self, head, state, description, *, context='code-review', url=None):
-        return self.github.status(head, context, state, description, url or self.run_url)
+        return self.github.status(head, context, state, _clip_description(description), url or self.run_url)
 
     def aggregate(self, head):
         """Publish the combined status of head, then re-read the sources until they agree with it.
@@ -140,21 +158,27 @@ class StatusWorkflow:
         """
         published = None
         for _ in range(AGGREGATE_ROUNDS):
-            current = resolve_status(self.github.api('pulls?state=open&per_page=100', pages=True),
-                                     self.github.api(f'commits/{head}/statuses?per_page=100', pages=True), head)
+            pulls = self.github.commit_pulls(head)
+            statuses = self.github.combined_statuses(head)
+            current = resolve_status(pulls, statuses, head)
+            if published is None:
+                existing = next((item for item in sorted(statuses, key=lambda item: item['id'], reverse=True)
+                                 if item.get('context') == 'code-review'), None)
+                if existing is not None and (existing['state'], existing.get('description')) == current:
+                    return
             if current == published:
                 return
             self.publish(head, *current)
             published = current
 
-    def begin_review(self, number, head, base):
-        self.publish(head, 'pending', f'Automated review is running for PR #{number} at {base[:12]}.',
-                     context=self.source('automated', number, base))
+    def begin_review(self, number, head, base_ref):
+        self.publish(head, 'pending', f'Automated review is running for PR #{number} targeting {base_ref}.',
+                     context=self.source('automated', number, base_ref))
         self.aggregate(head)
 
-    def finish_review(self, number, head, base, *, result, execution_succeeded):
+    def finish_review(self, number, head, base_ref, *, result, execution_succeeded):
         state = 'pending'
-        description = f'Automated review did not pass for PR #{number} at {base[:12]}.'
+        description = f'Automated review did not pass for PR #{number} targeting {base_ref}.'
         if execution_succeeded:
             state = result['state']
             require(state in {'success', 'failure'}, 'Missing verified review verdict')
@@ -162,10 +186,10 @@ class StatusWorkflow:
             if not result['converged']:
                 description = (f"Review did not converge after {result['rounds']} rounds "
                                f"for PR #{number}: P0={result['p0']}, P1={result['p1']}.")
-        self.publish(head, state, description, context=self.source('automated', number, base))
+        self.publish(head, state, description, context=self.source('automated', number, base_ref))
 
-    def approve(self, kind, number, head, base, description, url):
-        self.publish(head, 'success', description, context=self.source(kind, number, base), url=url)
+    def approve(self, kind, number, head, base_ref, description, url):
+        self.publish(head, 'success', description, context=self.source(kind, number, base_ref), url=url)
         self.aggregate(head)
 
     def accept_local(self, event):
@@ -178,7 +202,7 @@ class StatusWorkflow:
             logging.info('Ignoring local PASS: comment creator needs write permission')
             return
         pr = self.github.pull(number)
-        head, base = pr['head']['sha'], pr['base']['sha']
+        head, base, base_ref = pr['head']['sha'], pr['base']['sha'], pr['base']['ref']
         try:
             require(pr['state'] == 'open', 'PR is not open')
             fields = parse_comment(comment['body'])
@@ -190,7 +214,7 @@ class StatusWorkflow:
             self.github.comment(number, f"Local review PASS was not accepted for {head[:12]}: {error}.\n\n"
                                         f"Comment: {comment['html_url']}")
             return
-        self.approve('local', number, head, base, f'Local review passed for PR #{number} at {base[:12]}.',
+        self.approve('local', number, head, base_ref, f'Local review passed for PR #{number} targeting {base_ref}.',
                      comment['html_url'])
 
     def require_recent_base(self, reviewed, base):
@@ -202,11 +226,15 @@ class StatusWorkflow:
         require(comparison == 'ahead', 'Reviewed base is not an ancestor of the current base')
         old, new = (timestamp(self.github.api(f'commits/{sha}')['commit']['committer']['date'])
                     for sha in (reviewed, base))
-        require(timedelta(0) <= new - old <= MAX_BASE_LAG, 'Reviewed base must be within 48 hours of the current base')
+        # Ancestry is already guaranteed by compare=='ahead'; tolerate slight negative committer clock skew.
+        require(new - old <= MAX_BASE_LAG, 'Reviewed base must be within 48 hours of the current base')
 
     def skip_review(self, event):
         number = event.pr_number
         pr = self.github.pull(number)
+        if pr['state'] != 'open':
+            logging.info('Ignoring skip: PR #%s is not open', number)
+            return
         user, branch = str(event.comment['user']['id']), pr['base']['ref']
         allowed = user in self.skip_policy['all_branches'] or any(
             fnmatch.fnmatchcase(branch, pattern) and user in users
@@ -214,8 +242,8 @@ class StatusWorkflow:
         if not allowed:
             logging.info('Ignoring skip: user is not allowed for this target branch')
             return
-        head, base = pr['head']['sha'], pr['base']['sha']
-        self.approve('skip', number, head, base, f'Code review skipped for PR #{number} at {base[:12]}.',
+        head = pr['head']['sha']
+        self.approve('skip', number, head, branch, f'Code review skipped for PR #{number} targeting {branch}.',
                      self.run_url)
 
     def synchronize(self, event):

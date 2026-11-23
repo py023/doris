@@ -37,9 +37,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "lib"))
 
-from process import Workspace, boolean, log_failure, sh, step
+from process import Workspace, boolean, log_failure, register_secret, sh, step
 from review_github_api import GitHub, request_json
-from review_runtime import AuthPool, ObjectStore, Runtime
+from review_runtime import AuthPool, LocalAuthPool, ObjectStore, Runtime
 from review_workflow import ReviewWorkflow
 from status_workflow import BEGIN as LOCAL_REVIEW_MARKER
 from status_workflow import StatusWorkflow
@@ -111,7 +111,7 @@ class Event:
     @property
     def focus(self):
         if self.name == "workflow_dispatch":
-            return self.inputs.get("review_focus", "")
+            return self.inputs.get("review_focus") or ""
         return self.body[len("/review"):].strip()
 
     @property
@@ -128,7 +128,10 @@ class Event:
 
     @property
     def skip(self):
-        return self.is_pr_comment and not REVIEW_COMMAND.match(self.body) and "skip buildall" in self.body.lower()
+        if not self.is_pr_comment or REVIEW_COMMAND.match(self.body) or self.local_pass:
+            return False
+        unquoted = "\n".join(line for line in self.body.splitlines() if not line.lstrip().startswith(">"))
+        return "skip buildall" in unquoted.lower()
 
     @property
     def status_heads(self):
@@ -259,7 +262,11 @@ def parser():
     add(common, "sync-timeout", type=positive, default=1200)
     commands.add_parser("sync", parents=[common], help="Validate local/skip events and aggregate status")
     review = commands.add_parser("review", parents=[common], help="Run review or runtime canary")
-    add(review, "oss-access-key-file oss-secret-key-file", type=Path, required=True)
+    # FIXME(e2e): restore required=True on OSS keys and remove --codex-bin/--local-auth-file/--no-goal after E2E.
+    add(review, "oss-access-key-file oss-secret-key-file", type=Path)
+    add(review, "codex-bin")
+    add(review, "local-auth-file", type=Path)
+    review.add_argument("--no-goal", action="store_true", help="FIXME(e2e): omit --goal for standard local codex CLI")
     add(review, "telemetry-public-key-file telemetry-secret-key-file", type=Path)
     add(review, "command-timeout oss-timeout", type=positive)
     for name, default in REVIEW_DEFAULTS.items():
@@ -303,9 +310,13 @@ def object_store(options):
         config_path = Path(temporary) / "ossutil.ini"
         config = configparser.ConfigParser(interpolation=None)
         config.optionxform = str
+        access_key = read_secret(options.oss_access_key_file)
+        secret_key = read_secret(options.oss_secret_key_file)
+        register_secret(access_key)
+        register_secret(secret_key)
         config["Credentials"] = {"endpoint": options.oss_endpoint,
-                                 "accessKeyID": read_secret(options.oss_access_key_file),
-                                 "accessKeySecret": read_secret(options.oss_secret_key_file)}
+                                 "accessKeyID": access_key,
+                                 "accessKeySecret": secret_key}
         with config_path.open("w") as output:
             config.write(output)
         config_path.chmod(0o600)
@@ -324,6 +335,10 @@ def validate(options, event):
         raise ValueError("Canary requires --canary-auth-object")
     if not event.canary and not options.trusted_revision:
         raise ValueError("Review requires --trusted-revision")
+    # FIXME(e2e): remove local E2E exemption after E2E verification.
+    local_e2e = bool(options.codex_bin and options.local_auth_file)
+    if not local_e2e and (not options.oss_access_key_file or not options.oss_secret_key_file):
+        raise ValueError("Review requires --oss-access-key-file and --oss-secret-key-file")
 
 
 def run_worker(options):
@@ -349,6 +364,11 @@ def run_worker(options):
     if not options.review_author:
         options.review_author = request_json("user", env=env, timeout=options.api_timeout)["login"]
         logging.info("Reviewing as %s, the owner of the GitHub token", options.review_author)
+    # FIXME(e2e): remove local_e2e branch after local E2E verification.
+    if options.codex_bin and options.local_auth_file:
+        with Workspace(options.temp_dir) as workspace:
+            runtime = Runtime(options, None, LocalAuthPool(options.local_auth_file), env)
+            return ReviewWorkflow(options, github, statuses, runtime).run(event, workspace)
     with object_store(options) as store, Workspace(options.temp_dir) as workspace:
         runtime = Runtime(options, store, AuthPool(store, options.auth_prefix), env)
         return ReviewWorkflow(options, github, statuses, runtime).run(event, workspace)

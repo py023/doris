@@ -129,39 +129,62 @@ def record_failure(error, stdout="", stderr="", *, diagnostic=None):
     return ordinary, record
 
 
-def request_json(path, *, payload=None, pages=False, env=None, timeout=None, retry=None):
+def _retry_delay(attempt, record):
+    if record["http"]["status"] == 429:
+        retry_after = record["http"]["headers"].get("retry-after", "")
+        if retry_after.isdigit():
+            return min(int(retry_after), 60)
+    return 2 ** attempt
+
+
+def request_json(path, *, payload=None, pages=False, env=None, timeout=None, deadline=None, retry=None):
     """Call gh api and parse its JSON response.
 
     Reads, and writes the caller marks idempotent with retry=True, retry transient failures.
     A raised CalledProcessError or TimeoutExpired carries the response status as http_status.
+    When pages=True, paginated array pages are flattened; pages="raw" returns each page verbatim.
     """
-    command = ["gh", "api", path] + (["--paginate", "--slurp"] if pages else [])
+    paginate = bool(pages)
+    command = ["gh", "api", path] + (["--paginate", "--slurp"] if paginate else [])
     if payload is not None:
         command += ["--method", "POST", "--input", "-"]
     environment = {**(os.environ if env is None else env), "GH_DEBUG": "api", "NO_COLOR": "1"}
     retry = payload is None if retry is None else retry
+
+    def attempt_timeout():
+        if deadline is None:
+            return timeout
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError("Review's shared time budget was exhausted")
+        return seconds if timeout is None else min(timeout, seconds)
+
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            result = subprocess.run(command, env=environment, timeout=timeout, text=True, check=True,
+            result = subprocess.run(command, env=environment, timeout=attempt_timeout(), text=True, check=True,
                                     capture_output=True, input=None if payload is None else json.dumps(payload))
             break
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             ordinary, record = record_failure(error, error.stdout, error.stderr)
             error.http_status = record["http"]["status"]
             if retry and attempt < ATTEMPTS and error.http_status in TRANSIENT:
-                time.sleep(2 ** attempt)
-                continue
+                delay = _retry_delay(attempt, record)
+                if deadline is None or deadline - time.monotonic() > delay:
+                    time.sleep(delay)
+                    continue
             error.stderr = ordinary + "\n" + record["summary"]
             raise
         except OSError as error:
             record_failure(error)
             raise
-    response, ordinary = split_trace(result.stderr)
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError as error:
+        response, ordinary = split_trace(result.stderr)
         record_failure(error, result.stdout, ordinary, diagnostic=response)
         raise
+    if pages == "raw":
+        return data
     return [item for page in data for item in page] if pages else data
 
 
@@ -171,30 +194,30 @@ class GitHub:
     def __init__(self, repository, *, env=None, timeout=None, deadline=None):
         self.repository, self.env, self.timeout, self.deadline = repository, env, timeout, deadline
 
-    def remaining(self):
-        if self.deadline is None:
-            return self.timeout
-        seconds = self.deadline - time.monotonic()
-        if seconds <= 0:
-            raise TimeoutError("Review's shared time budget was exhausted")
-        return seconds if self.timeout is None else min(self.timeout, seconds)
-
     def api(self, path, *, payload=None, pages=False, retry=None):
         return request_json(f"repos/{self.repository}/{path}", payload=payload, pages=pages,
-                            env=self.env, timeout=self.remaining(), retry=retry)
+                            env=self.env, timeout=self.timeout, deadline=self.deadline, retry=retry)
 
     def pull(self, number):
         return self.api(f"pulls/{number}")
 
-    def require_target(self, number, head, base=None):
-        """Return the PR, or stop when it closed, moved to a new head, or (if given) changed base."""
+    def commit_pulls(self, head):
+        return self.api(f"commits/{head}/pulls?per_page=100", pages=True)
+
+    def combined_statuses(self, head):
+        """Latest commit status per context, deduplicated server-side by GitHub."""
+        pages = self.api(f"commits/{head}/status?per_page=100", pages="raw")
+        return [item for page in pages for item in page.get("statuses", [])]
+
+    def require_target(self, number, head, base_ref=None):
+        """Return the PR, or stop when it closed, moved to a new head, or retargeted its base branch."""
         pr = self.pull(number)
         if pr["state"] != "open":
             raise ReviewSuperseded(f"PR #{number} is no longer open; stopping its review")
         if pr["head"]["sha"] != head:
             raise ReviewSuperseded(f"PR head changed to {pr['head']['sha']}; stopping superseded review")
-        if base is not None and pr["base"]["sha"] != base:
-            raise ValueError("PR base changed; refusing a stale review")
+        if base_ref is not None and pr["base"]["ref"] != base_ref:
+            raise ReviewSuperseded(f"PR target branch changed to {pr['base']['ref']}; stopping superseded review")
         return pr
 
     def status(self, head, context, state, description, url):

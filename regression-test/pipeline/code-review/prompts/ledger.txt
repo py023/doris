@@ -1,12 +1,12 @@
 # Shared Subagent Review Ledger
 
-This is the shared source of truth for subagent-assisted review. The main agent owns every `## Main ...`
-section, the final statuses and deduplication, the GitHub review submission and its verification.
+This is the main source of truth for subagent-assisted review. The main agent exclusively owns this file,
+every `## Main ...` section, the final statuses and deduplication, and the final output JSON file.
 
 Rules for subagents:
-- Read this whole file before reviewing.
-- Append only to your own section under `## Subagent Candidate Sections`.
-- Never rewrite this file, edit another section, edit repository source files, or submit GitHub comments.
+- Read this whole file before reviewing (read-only).
+- Write candidates ONLY to your own assigned file under `subagents/<subagent-id>.md`.
+- Never edit this file, another subagent's file, or repository source files, and never attempt GitHub writes.
 - If a candidate overlaps an existing one, record it with status `duplicate` and reference the existing candidate ID.
 
 Candidate statuses:
@@ -17,7 +17,7 @@ Candidate statuses:
 - dismissed: disproved, with concrete evidence
 - unresolved: still open, with the concrete remaining question
 
-Candidate format:
+Candidate format (used in `subagents/<subagent-id>.md`):
 
 - ID:
   Owner:
@@ -42,9 +42,9 @@ Risk focus item format (Status: open, concluded or unresolved):
   Question for risk-focused subagent:
   Final conclusion:
 
-## Subagent Candidate Sections
+## Subagent Reports Index
 
-The main agent adds one `### <subagent ID>: <assigned scope>` section here for each subagent it spawns.
+The main agent lists each spawned subagent's ID, assigned scope, and report file (`subagents/<subagent-id>.md`) here.
 
 ## Main Merged Findings
 

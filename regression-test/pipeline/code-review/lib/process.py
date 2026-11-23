@@ -38,10 +38,17 @@ PROCESS_EXIT_GRACE_SECONDS = 5
 RECOVERABLE = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 SECRET_FIELD = (r"(?:access_token|refresh_token|id_token|token|api_key|secret|"
                 r"client_secret|password|authorization|cookie|set-cookie)")
+_EXTRA_SECRETS: set[str] = set()
 
 
 class StepTimeout(Exception):
     """A workflow step exhausted its wall-clock budget."""
+
+
+def register_secret(value):
+    """Register an in-memory secret for redaction without exporting it to os.environ."""
+    if value:
+        _EXTRA_SECRETS.add(value)
 
 
 def redact(value):
@@ -49,15 +56,19 @@ def redact(value):
     if isinstance(value, bytes):
         value = value.decode("utf-8", errors="replace")
     value = value or ""
+    secrets = list(_EXTRA_SECRETS)
     for name, secret in os.environ.items():
         if re.search(r"(?:TOKEN|SECRET|PASSWORD|(?:^|_)KEY|(?:^|_)AK|(?:^|_)SK)$", name) and secret:
-            for encoded in (secret, json.dumps(secret)[1:-1]):
-                value = value.replace(encoded, "[REDACTED]")
+            secrets.append(secret)
+    for secret in secrets:
+        for encoded in (secret, json.dumps(secret)[1:-1]):
+            value = value.replace(encoded, "[REDACTED]")
     value = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+)\b", "[REDACTED]", value)
     value = re.sub(r'(?i)(["\']?' + SECRET_FIELD + r'["\']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|[^\r\n,}]+)',
                    r'\1"[REDACTED]"', value)
     value = re.sub(r"(https?://)[^/\s:@]+:[^/@\s]+@", r"\1[REDACTED]@", value)
-    return re.sub(r"(?i)([?&](?:token|access_token|signature|sig|key)=)[^&\s\"']+", r"\1[REDACTED]", value)
+    return re.sub(r"(?i)([?&](?:token|access_token|signature|sig|key|ossaccesskeyid)=)[^&\s\"']+",
+                  r"\1[REDACTED]", value)
 
 
 def log_failure(label, error):
@@ -76,9 +87,12 @@ def step(label, seconds):
     started = time.monotonic()
     previous_handler = signal.getsignal(signal.SIGALRM)
     previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    outer_expired = False
 
     def expired(signum, frame):
+        nonlocal outer_expired
         if previous_timer[0] and previous_timer[0] <= seconds:
+            outer_expired = True
             previous_handler(signum, frame)
         raise StepTimeout(f"{label} timed out after {seconds:g} seconds")
 
@@ -93,7 +107,9 @@ def step(label, seconds):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_handler)
-        if previous_timer[0]:
+        # Do not re-arm a 1us timer when the outer step already raised StepTimeout,
+        # otherwise a second SIGALRM interrupts the outer block's finally cleanup.
+        if previous_timer[0] and not outer_expired:
             signal.setitimer(signal.ITIMER_REAL,
                              max(0.000001, previous_timer[0] - (time.monotonic() - started)),
                              previous_timer[1])
@@ -108,11 +124,23 @@ def sh(*argv, cwd=None, env=None, timeout=None, capture=False, input=None, check
 
 def stop(process):
     try:
-        process.send_signal(signal.SIGINT)
+        # FIXME(e2e): remove non-Linux process-group fallback after local E2E verification.
+        if sys.platform != "linux" and process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+        else:
+            process.send_signal(signal.SIGINT)
         process.wait(timeout=PROCESS_EXIT_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
         pass
     finally:
+        if sys.platform != "linux" and process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         process.kill()
         process.wait()
 
@@ -152,8 +180,8 @@ def supervise(command, stdout_path, stderr_path, timeout, *, reaper, env=None, p
                 except subprocess.TimeoutExpired:
                     pump()
         finally:
-            # Defer cancellation until the child and adopted descendants have been reaped.
-            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            # Defer cancellation and step timeouts until the child and adopted descendants have been reaped.
+            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGALRM})
             try:
                 try:
                     if process is not None:
@@ -169,6 +197,10 @@ class ChildReaper:
     """Own orphaned commands in this dedicated worker process."""
 
     def __init__(self):
+        # FIXME(e2e): remove non-Linux fallback after local E2E verification.
+        if sys.platform != "linux":
+            self.children = None
+            return
         self.children = Path(f"/proc/self/task/{os.getpid()}/children")
         self.children.read_text()
         prctl = ctypes.CDLL(None, use_errno=True).prctl
@@ -181,6 +213,9 @@ class ChildReaper:
             raise OSError(error, os.strerror(error))
 
     def reap(self):
+        # FIXME(e2e): remove non-Linux fallback after local E2E verification.
+        if self.children is None:
+            return
         # Called only after the supervised child was waited for; this worker runs
         # no other concurrent subprocesses, so every remaining child is an orphan.
         deadline = time.monotonic() + PROCESS_EXIT_GRACE_SECONDS

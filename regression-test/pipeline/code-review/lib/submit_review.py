@@ -24,11 +24,12 @@ import json
 import re
 import subprocess
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from process import require, write_json
 from review_github_api import GitHub, ReviewSuperseded
 
+OUTPUT_FILE = "review-output.json"
 SUBMISSION_FILE = "review-submission.json"
 REJECTION_FILE = "review-submission-rejected.json"
 RUN_FILE = "review-run.json"
@@ -59,6 +60,8 @@ def validate_submission(value):
         require(isinstance(comment, dict) and set(comment) == COMMENT_FIELDS,
                 "Each finding requires exactly path, line, side and body")
         require(isinstance(comment["path"], str) and comment["path"], "Finding path is empty")
+        require(not comment["path"].startswith(("./", "/")) and ".." not in PurePosixPath(comment["path"]).parts,
+                "Finding path must be a normalized repository-relative path")
         require(type(comment["line"]) is int and comment["line"] > 0, "Finding line must be a positive integer")
         require(comment["side"] in {"LEFT", "RIGHT"}, "Finding side must be LEFT or RIGHT")
         require(isinstance(comment["body"], str), "Finding body must be text")
@@ -84,20 +87,30 @@ class Delivery:
         self.pulls = f"pulls/{run['pr_number']}"
 
     def require_target(self):
-        self.github.require_target(self.run["pr_number"], self.run["head_sha"], self.run["base_sha"])
+        if not self.run.get("manage_status", True):
+            return
+        self.github.require_target(self.run["pr_number"], self.run["head_sha"], self.run.get("base_ref"))
 
     def reviews(self):
-        return self.github.api(f"{self.pulls}/reviews", pages=True)
+        return self.github.api(f"{self.pulls}/reviews?per_page=100", pages=True)
 
     def comments(self):
-        return self.github.api(f"{self.pulls}/comments", pages=True)
+        return self.github.api(f"{self.pulls}/comments?per_page=100", pages=True)
 
-    def owned(self, item):
-        """Whether the review bot wrote this review/comment on this head after the invocation started."""
+    def authored(self, item):
+        """Whether the review bot wrote this review/comment on this head."""
         run = self.run
         return ((item.get("user") or {}).get("login") == run["review_author"]
-                and item.get("commit_id") == run["head_sha"]
-                and (item.get("submitted_at") or item.get("created_at") or "") >= run["started_at"])
+                and item.get("commit_id") == run["head_sha"])
+
+    def is_concurrent_review(self, review):
+        """Whether another review run submitted this review on the same head after we started."""
+        if not self.authored(review):
+            return False
+        baseline = self.run.get("baseline_review_ids")
+        if baseline is not None:
+            return review.get("id") not in set(baseline)
+        return (review.get("submitted_at") or review.get("created_at") or "") >= self.run["started_at"]
 
     def payload(self, submission):
         counts = [0, 0, 0, 0]
@@ -166,7 +179,7 @@ class Delivery:
         reviews = self.reviews()
         matching = [review for review in reviews if marker in (review.get("body") or "")]
         if not matching and submit:
-            if any(self.owned(review) for review in reviews):
+            if any(self.is_concurrent_review(review) for review in reviews):
                 reason = "Another review run submitted a review for this head; refusing a duplicate"
                 # A rejected candidate, not a POST intent: completion still requires readback.
                 write_json(self.context / REJECTION_FILE, {"reason": reason, "submission": submission})
@@ -177,14 +190,14 @@ class Delivery:
         require(len(matching) == 1, "Could not verify exactly one final review from this invocation")
         review = matching[0]
         expected_state = "CHANGES_REQUESTED" if payload["event"] == "REQUEST_CHANGES" else "COMMENTED"
-        require(self.owned(review) and review.get("state") == expected_state and review.get("body") == payload["body"],
-                "Final review author, head, timestamp, state or summary did not match")
+        require(self.authored(review) and review.get("state") == expected_state and review.get("body") == payload["body"],
+                "Final review author, head, state or summary did not match")
         # Replies may arrive while the model wraps up. They are not part of the
         # declared inline set and must not invalidate an otherwise complete review.
         comments = [comment for comment in self.comments()
                     if comment.get("pull_request_review_id") == review["id"] and comment.get("in_reply_to_id") is None]
         require(Counter(map(anchor, comments)) == Counter(map(anchor, payload["comments"]))
-                and all(self.owned(comment) for comment in comments),
+                and all(self.authored(comment) for comment in comments),
                 "Final review inline comments were not completely verified")
         # Recheck after the API reads so a moving PR cannot pass an obsolete review.
         self.require_target()

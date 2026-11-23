@@ -29,6 +29,8 @@ from collections import deque
 from copy import deepcopy
 from datetime import datetime
 
+from process import redact
+
 MS = 1_000_000
 TEXT_LIMIT = 40_000
 PROMPT_LIMIT = 200_000
@@ -89,7 +91,7 @@ def attributes(values):
             return {'doubleValue': item}
         if isinstance(item, list):
             return {'arrayValue': {'values': [value(part) for part in item]}}
-        return {'stringValue': text(item)}
+        return {'stringValue': redact(text(item))}
     return [{'key': key, 'value': value(item)} for key, item in values.items() if item is not None]
 
 
@@ -147,8 +149,9 @@ def item_shape(item):
         inputs = {key: clip(item.get(key)) for key in fields}
         fields = ('result', 'error') if mcp else ('receiver_thread_ids', 'agents_states')
         outputs = dict(status=status, **{key: clip(item.get(key)) for key in fields})
-        name = f"mcp.{item['server']}.{item['tool']}" if mcp else f"collab.{item['tool']}"
-        meta = dict(tool=item['tool'], status=status, step_kind='tool')
+        name = (f"mcp.{item.get('server', 'unknown')}.{item.get('tool', 'unknown')}"
+                if mcp else f"collab.{item.get('tool', 'unknown')}")
+        meta = dict(tool=item.get('tool', 'unknown'), status=status, step_kind='tool')
     elif kind == 'web_search':
         inputs = {key: item.get(key) for key in ('query', 'action')}
         outputs = dict(status='completed', query=item.get('query'))
@@ -174,8 +177,18 @@ def session_text(content):
                 PROMPT_LIMIT)
 
 
+def _dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _parent_thread_id(meta):
+    source = _dict(meta.get('source'))
+    spawn = _dict(_dict(source.get('subagent')).get('thread_spawn'))
+    return meta.get('parent_thread_id') or spawn.get('parent_thread_id') or ''
+
+
 def session_shape(event, outputs):
-    kind, payload = event['type'], event.get('payload') or {}
+    kind, payload = event['type'], _dict(event.get('payload'))
     item = payload.get('type', 'unknown')
     name, inputs, result = kind, {'session_event_type': kind}, clip(payload)
     generation, metadata = False, {'session_event_type': kind, 'item_type': item}
@@ -197,7 +210,7 @@ def session_shape(event, outputs):
     elif kind == 'response_item':
         name = 'response_item.' + item
         if item == 'message':
-            role = payload['role']
+            role = payload.get('role') or 'unknown'
             name, generation = 'message.' + role, role == 'assistant'
             inputs.update(item_type=item, role=role, phase=payload.get('phase'))
             content = session_text(payload.get('content'))
@@ -206,14 +219,16 @@ def session_shape(event, outputs):
             else:
                 inputs['content'], result = content, {'status': 'recorded', 'role': role}
         elif item == 'function_call':
-            call_id = payload['call_id']
+            call_id = payload.get('call_id', '')
             output = outputs.get(call_id)
-            name = 'tool.' + payload['name']
+            name = 'tool.' + (payload.get('name') or 'unknown')
             inputs = {key: clip(jsonish(payload.get(key))) for key in ('name', 'call_id', 'arguments')}
-            result = dict(call_id=call_id, output=clip(jsonish(output['output'])) if output else None,
+            result = dict(call_id=call_id, output=clip(jsonish(output.get('output'))) if output else None,
                           status='completed' if output else 'unknown')
         elif item == 'function_call_output':
-            name, inputs, result = 'tool_output', {'call_id': payload['call_id']}, clip(jsonish(payload['output']))
+            name = 'tool_output'
+            inputs = {'call_id': payload.get('call_id', '')}
+            result = clip(jsonish(payload.get('output')))
         elif item == 'reasoning':
             name = 'reasoning'
             inputs.update(item_type=item, encrypted_content_present=bool(payload.get('encrypted_content')))
@@ -276,7 +291,7 @@ class Exporter:
                         'events_since_previous_agent_message': context}
                     if previous:
                         inputs['previous_agent_message'] = {'id': previous.get('id', ''),
-                                                            'text': clip(previous['text'])}
+                                                            'text': clip(previous.get('text') or '')}
                     else:
                         inputs['turn_input'] = clip(prompt)
                     previous, context = item, []
@@ -300,11 +315,12 @@ class Exporter:
                         thread_id=meta['id'], session_file=str(path), session_event_count=len(events))
         metadata.update({key: meta.get(key) or spawn.get(key) or ''
                          for key in ('parent_thread_id', 'agent_nickname', 'agent_role')})
-        messages = [e['payload'] for e in events if e['type'] == 'response_item' and e['payload']['type'] == 'message']
-        prompt = next((session_text(p['content']) for p in messages if p['role'] == 'user'), text(metadata))
-        final = next((session_text(p['content']) for p in reversed(messages) if p['role'] == 'assistant'), '')
-        final = final or next((e['payload']['message'] for e in reversed(events)
-                              if e['type'] == 'event_msg' and e['payload']['type'] == 'agent_message'), '')
+        messages = [_dict(e.get('payload')) for e in events
+                    if e['type'] == 'response_item' and _dict(e.get('payload')).get('type') == 'message']
+        prompt = next((session_text(p.get('content')) for p in messages if p.get('role') == 'user'), text(metadata))
+        final = next((session_text(p.get('content')) for p in reversed(messages) if p.get('role') == 'assistant'), '')
+        final = final or next((_dict(e.get('payload')).get('message') or '' for e in reversed(events)
+                              if e['type'] == 'event_msg' and _dict(e.get('payload')).get('type') == 'agent_message'), '')
         trace = self.trace(target, self.options.subagent_trace_name,
                            f"{self.options.request_id}:subagent:{meta['id']}", metadata)
         base = time.time_ns()
@@ -314,14 +330,15 @@ class Exporter:
                          starts[0], max(starts) + MS)
         outputs = {}
         for event in events:
-            payload = event.get('payload', {})
-            if payload.get('type') == 'function_call_output':
+            payload = _dict(event.get('payload'))
+            if payload.get('type') == 'function_call_output' and payload.get('call_id'):
                 outputs.setdefault(payload['call_id'], payload)
-        calls = {e['payload']['call_id'] for e in events
-                 if e['type'] == 'response_item' and e['payload']['type'] == 'function_call'}
+        calls = {_dict(e.get('payload')).get('call_id') for e in events
+                 if e['type'] == 'response_item' and _dict(e.get('payload')).get('type') == 'function_call'
+                 and _dict(e.get('payload')).get('call_id')}
         for event, start in zip(events, starts):
-            payload = event.get('payload', {})
-            if payload.get('type') == 'function_call_output' and payload['call_id'] in calls:
+            payload = _dict(event.get('payload'))
+            if payload.get('type') == 'function_call_output' and payload.get('call_id') in calls:
                 continue  # Rendered as the output of its function_call span.
             name, inputs, result, generation, metadata = session_shape(event, outputs)
             trace.add(name, inputs, result, start, start + 750_000, parent=root, generation=generation,
@@ -419,14 +436,27 @@ class Exporter:
         events = load_events(context / 'codex-events.jsonl')
         self.upload(self.main_trace(target, prompt, final, events))
         expected = {thread for e in events for thread in ((e.get('item') or {}).get('receiver_thread_ids') or [])}
-        count = 0
+        loaded = []
         for path in sorted((home / 'sessions').rglob('*.jsonl')):
             session = load_events(path)
-            meta = next((e['payload'] for e in session if e['type'] == 'session_meta'), {})
+            meta = next((_dict(e.get('payload')) for e in session if e['type'] == 'session_meta'), {})
+            loaded.append((path, session, meta))
+        if expected:
+            # Transitively include nested subagents spawned by direct subagents.
+            grew = True
+            while grew:
+                grew = False
+                for _, _, meta in loaded:
+                    tid = meta.get('id')
+                    if tid and tid not in expected and _parent_thread_id(meta) in expected:
+                        expected.add(tid)
+                        grew = True
+        count = 0
+        for path, session, meta in loaded:
             source = meta.get('source')
             eligible = meta.get('id') in expected if expected else (
                 meta.get('thread_source') == 'subagent' or isinstance(source, dict) and bool(source.get('subagent')))
-            if eligible:
+            if eligible and meta.get('id'):
                 self.upload(self.subagent_trace(target, path, session, meta))
                 count += 1
                 if count == MAX_SUBAGENT_TRACES:
